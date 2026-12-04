@@ -10,7 +10,7 @@ from werkzeug.wrappers import Response
 
 from aggregator.app import create_app
 
-ALWAYS_OPEN = {"auth.login", "auth.logout", "static",
+ALWAYS_OPEN = {"auth.login", "auth.logout", "static", "public.robots_txt",
                # OIDC sign-in (#28), registered only when OIDC is on (production since 2026-10-29).
                "auth.oidc_login", "auth.oidc_callback",
                  # Return from provider sign-out (#40): checks a one-time state, then redirects to sign-in.
@@ -40,7 +40,9 @@ def _signed_out_answers(public_read):
         url = rule.build({arg: 1 for arg in rule.arguments}, append_unknown=False)[1]
         response = client.get(url, base_url="http://localhost")
         location = response.headers.get("Location", "")
-        if not (response.status_code in (301, 302) and "/auth/login" in location):
+        # A 401 answers nothing either: it is what background fragments send, so a
+        # page's script can send the browser to the login page itself.
+        if not (response.status_code in (301, 302) and "/auth/login" in location) and response.status_code != 401:
             answered.add(rule.endpoint)
     return answered
 

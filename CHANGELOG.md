@@ -6,7 +6,18 @@ All notable changes to MuckScraper are documented here.
 
 ## [Unreleased]
 
+### Upgrading
+- **Run `./install.sh` between fetches.** It applies one migration, which only
+  adds the `read_items` table (Mark as read). Nothing you configured changes.
+
 ### Added
+- Mark as read, per reader. A signed-in reader can mark a story read from a
+  Headlines card (Mark as read, with Undo for twelve seconds) or from the story
+  or article page. Read stories drop out of that reader's Headlines, with a
+  note saying how many are hidden, and the new Recently read page (sidebar)
+  lists them, newest first, with search and a Mark unread button that brings a
+  story back. Other readers are unaffected, and RSS and JSON feeds still list
+  every story. New table `read_items` (migration `c3a8e5d1b7f4`).
 - Backfill: "Continue after runs" (Settings > LLM providers, or
   `BACKFILL_AUTO_RESUME=true`; off by default). When a scheduled run stops the
   backfill, it starts again when the run ends, in the same order, and the
@@ -38,10 +49,31 @@ All notable changes to MuckScraper are documented here.
   are alike. One scandal had taken five of an edition's 20 places.
 
 ### Fixed
+- After a sign-in session timed out (OIDC `session_lifetime`), the sidebar's
+  LLM status poll followed the login redirect and showed the LLM as offline.
+  It now gets a 401 and the page reloads to the sign-in page.
+- The startup fetch no longer holds up the scheduler. It ran before the
+  scheduler started, so for the hour or more a run takes, nothing else ran: a
+  backfill requested from the admin page waited for the next restart's run to
+  end. It is now a job of its own, and pipeline runs still never overlap (a
+  scheduled hour that comes during a run is skipped).
 - An edition no longer drops a story as a "duplicate" of an unrelated one
   because two of their article titles look alike (a newsletter title covering
   two stories, or two events in one place); near-identical titles now also
   need the stories' articles to be alike, as shared title words already did.
+- Published editions stay as they went out. A past edition is re-exported
+  only to fill in a story that had no text yet (after an LLM outage), not
+  every time one of its stories gains articles and is rewritten; that had
+  put a regenerated headline back on a hand-corrected page.
+- "Back" links no longer nest: a page passes on the page it came from, but
+  not that page's own back link. Two pages linking to each other (a story and
+  its op-ed columns) used to build ever-longer new addresses, and a crawler
+  walked thousands of them. The app also serves a `robots.txt` that keeps
+  well-behaved crawlers off those back-link copies.
+  Old nested addresses now redirect once to their one-level form.
+- The running-story cap no longer links stories just because their headlines
+  name the same holiday ("Thanksgiving" had tied an insurer's tech outage to
+  the Macy's parade).
 
 ## [1.2.0] - 2026-11-12
 
