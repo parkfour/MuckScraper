@@ -42,7 +42,7 @@ Always use the dedicated GitHub identity and SSH agent configuration when commit
 * **PR #48** (`feat/edition-feed-all-stories` - commit `ef9f65a` / `8303e49`): Exports all stories in the published edition for `/headlines.rss` and `/headlines.json` rather than paginating to 10 stories. Merged 2026-11-21.
 
 ### Submitted / Active PRs
-*(None currently active)*
+* **`fix/gemini-http-timeout`** (commit `4b6f3f3`, rebased on `upstream/main` `1fff65d`): Configures explicit `HttpOptions(timeout=...)` (in ms) on `google-genai` client initialization (`GEMINI_TIMEOUT_SECONDS`, default 60s) and per-call `generate_content`/`embed_content` requests so stalled Gemini API calls time out instead of hanging APScheduler jobs indefinitely. Submitted 2026-12-04.
 
 ### Closed / Upstream Policy Decisions
 * **PR #47** (`feat/scraper-fallback-plugins`):
@@ -70,6 +70,7 @@ Always use the dedicated GitHub identity and SSH agent configuration when commit
   * `muckscraper-docker-restart-proxy-1`: Helper container to trigger container reboots via Docker socket.
 * **Database & Migration Memory**:
   * Earlier versions used a dedicated Meilisearch container. As of upstream v1.1.0, Meilisearch was fully retired in favor of PostgreSQL native full-text + pgvector search.
+  * Upstream `1fff65d` migrations `d3b8f6a1e2c9` (`config_settings`) and `c3a8e5d1b7f4` (`read_items`) were applied on `lakefour` on 2026-12-04.
 * **Public Gateway & Reverse Proxy**:
   * Apache virtual host on `center` (`/etc/apache2/sites-available/news.parkfour.com-ssl.conf`) terminates TLS (`https://news.parkfour.com`) and reverse proxies both HTTP and WebSocket traffic (for live edition generation progress) to `lakefour.n.parkfour.com:5000`.
 
@@ -95,6 +96,7 @@ Always use the dedicated GitHub identity and SSH agent configuration when commit
 2. **Pluggable Scraper Fallback Architecture & Unpaywall Plugin (`news_fetcher/scraper_plugins.py`, `news_fetcher/unpaywall.py`)**:
    * Decoupled fallback plugin architecture; chains through registered recovery plugins when core scraping fails or is sparse.
    * Resolves paywalled or restricted news links via Unpaywall and Wayback Machine raw HTML (`id_`), cleans tracking parameters, extracts JSON-LD metadata, and detects Cloudflare blocks.
+   * Forwarded `ENABLE_UNPAYWALL_FALLBACK` and `SCRAPER_FALLBACK_PLUGINS` in `docker-compose.yml` and enabled `ENABLE_UNPAYWALL_FALLBACK=true` in `lakefour`'s `.env` on 2026-12-04. Catalog backfill (`news_fetcher/unpaywall_backfill.py` for 12,210 candidates) was launched in the background inside `muckscraper-scheduler-1` on 2026-12-04.
 3. **Pluggable RSS 2.0 & JSON Feed Export Plugin (`aggregator/feed_export.py`)**:
    * Outbound syndication for editions and stories on `/headlines`, `/articles`, and `/multi-stories`.
    * Transparent format negotiation (`.rss`, `.json`, `/feed.xml`, `?format=rss`, `?format=json`, Accept headers) and HTML `<head>` auto-discovery.
@@ -107,6 +109,8 @@ Always use the dedicated GitHub identity and SSH agent configuration when commit
    * Eliminates large spacing gaps around smart quotes/apostrophes by prioritizing Western system fonts and forcing `font-kerning: normal`.
 7. **OpenAI Endpoint Transient Retries**:
    * Retries transient 502/503/504 errors with exponential backoff on OpenAI-compatible API providers.
+8. **Gemini Explicit HTTP Timeouts (`news_fetcher/llm_client.py`)**:
+   * Sets `HttpOptions(timeout=...)` (in ms) on `genai.Client` (`GEMINI_TIMEOUT_SECONDS`, default 60s) and per-call `generate_content` / `embed_content` to prevent `google-genai`'s `timeout=None` default from hanging scheduled runs indefinitely.
 
 ### Historical Context: `lakefour/local-wip`
 * `lakefour/local-wip` (commit `f262abb`) was the historical snapshot branch used to preserve uncommitted local features from `lakefour` before standardizing on git worktrees.
