@@ -40,9 +40,10 @@ Always use the dedicated GitHub identity and SSH agent configuration when commit
 * **PR #45** (`fix/openai-compatible-transient-retries` - commit `ffe31b8`): Adds transient error retries (502, 503, 504) for OpenAI-compatible LLM endpoints. Merged 2026-11-11.
 * **PR #46** (`feat/feed-export-plugin` - commit `27b3554` / `d791c9a`): Adds outbound feed syndication (RSS 2.0 and JSON Feed 1.1) for `/headlines`, `/admin/articles`, and `/admin/multi-stories` with scoped token auth, safe escaping, RFC 3339 timestamps, and absolute self-links. Merged 2026-11-17.
 * **PR #48** (`feat/edition-feed-all-stories` - commit `ef9f65a` / `8303e49`): Exports all stories in the published edition for `/headlines.rss` and `/headlines.json` rather than paginating to 10 stories. Merged 2026-11-21.
+* **PR #63** (`fix/gemini-http-timeout` - commit `e94423b`): Configures explicit `HttpOptions(timeout=...)` (in ms) on `google-genai` client initialization (`GEMINI_TIMEOUT_SECONDS`, default 60s) and per-call `generate_content`/`embed_content` requests so stalled Gemini API calls time out instead of hanging APScheduler jobs indefinitely. Merged upstream before v1.3.0.
 
 ### Submitted / Active PRs
-* **`fix/gemini-http-timeout`** (commit `4b6f3f3`, rebased on `upstream/main` `1fff65d`): Configures explicit `HttpOptions(timeout=...)` (in ms) on `google-genai` client initialization (`GEMINI_TIMEOUT_SECONDS`, default 60s) and per-call `generate_content`/`embed_content` requests so stalled Gemini API calls time out instead of hanging APScheduler jobs indefinitely. Submitted 2026-12-04.
+* *(None currently open)*
 
 ### Closed / Upstream Policy Decisions
 * **PR #47** (`feat/scraper-fallback-plugins`):
@@ -71,6 +72,7 @@ Always use the dedicated GitHub identity and SSH agent configuration when commit
 * **Database & Migration Memory**:
   * Earlier versions used a dedicated Meilisearch container. As of upstream v1.1.0, Meilisearch was fully retired in favor of PostgreSQL native full-text + pgvector search.
   * Upstream `1fff65d` migrations `d3b8f6a1e2c9` (`config_settings`) and `c3a8e5d1b7f4` (`read_items`) were applied on `lakefour` on 2026-12-04.
+  * Upstream `v1.4.0` (`68efa1a`) synced and deployed on `lakefour` on 2026-12-13: images rebuilt on Python 3.13 (`python:3.13-slim`, `nh3`, `psycopg2-binary 2.9.11`, `SQLAlchemy 1.4.54`) and migrations `f2c4a6e8b1d3` through `e8c4a2f6d1b9` applied.
 * **Public Gateway & Reverse Proxy**:
   * Apache virtual host on `center` (`/etc/apache2/sites-available/news.parkfour.com-ssl.conf`) terminates TLS (`https://news.parkfour.com`) and reverse proxies both HTTP and WebSocket traffic (for live edition generation progress) to `lakefour.n.parkfour.com:5000`.
 
