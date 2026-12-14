@@ -35,14 +35,14 @@ Most aggregators hand you a list of links. MuckScraper is built around stories, 
 ## Screenshots
 
 ### Headlines
-The latest published edition, with each story's Left / Center / Right coverage count and summary.
+The latest published edition, with each story's Left / Center / Right coverage count and summary. When several outlets report the same event at once, a Breaking News bar sits above it (optional, off by default).
 ![Headlines in light mode](screenshots/light_mode.png)
 
 ### Grouped Stories (dark mode)
 ![Grouped Stories in dark mode](screenshots/dark_mode.png)
 
 ### Multi-Source Story View
-One story, 88 articles from 20 outlets: the summary up top, then how the left, center and right are each covering it.
+One story, 37 articles from 19 outlets: the summary up top, then how the left, center and right are each covering it.
 ![Story Reader](screenshots/story_reader1.png)
 ![How each side is covering it](screenshots/story_reader2.png)
 
@@ -52,15 +52,17 @@ Columns are kept out of the news but linked to the story they argue about, filed
 ![Op/Ed page](screenshots/oped.png)
 
 ### Bias Tags
-Every card counts the left, center and right outlets covering the story; when one side trails, a button fetches more coverage from that side.
+Every card counts the left, center and right outlets covering the story; when one side trails, the card's menu fetches more coverage from that side.
 ![Bias Tags](screenshots/bias_tags1.png)
 ![Bias Tags](screenshots/bias_tags2.png)
 
 ### Search
-Stories and articles in dense, sortable tables, filtered by time window, with Left / Center / Right counts per story.
+Stories and articles in dense, sortable tables, filtered by time window, with Left / Center / Right counts per story, plus Outlets and Journalists lists, A to Z.
 ![Search](screenshots/search.png)
+![Journalists list on Search](screenshots/search_journalists.png)
 
 ### Article Reader
+One article with its outlet, byline and leaning, how it was read, then its summary and analysis. Mark as read works here and on story cards.
 ![Article Reader](screenshots/article_reader1.png)
 ![Article Reader](screenshots/article_reader2.png)
 
@@ -71,7 +73,7 @@ Stories and articles in dense, sortable tables, filtered by time window, with Le
 
 ## Tech Stack
 
-- **Backend:** Python, Flask, SQLAlchemy
+- **Backend:** Python 3.13, Flask, SQLAlchemy
 - **Database:** PostgreSQL with pgvector
 - **Search:** Postgres full-text search (`tsvector` + `pg_trgm`)
 - **News Data:** NewsAPI and GNews, with RSS support
@@ -94,6 +96,13 @@ muckscraper/
 │   ├── feed_export.py              # RSS 2.0 / JSON Feed output for the story lists
 │   ├── accounts.py                 # Account form validation (profile page, user admin)
 │   ├── oidc.py                     # Optional OpenID Connect sign-in (docs/OIDC.md)
+│   ├── oidc_logout.py              # Encrypted, time-limited ID tokens for optional provider sign-out
+│   ├── config_store.py             # Settings saved from the admin UI (LLM providers, source API keys)
+│   ├── secret_box.py               # Encrypts secrets saved in the database (CONFIG_ENCRYPTION_KEY)
+│   ├── feed_prefs.py               # Per-user feed defaults (what All / Grouped Stories open with)
+│   ├── reads.py                    # Mark as read: each reader's read stories and articles
+│   ├── breaking.py                 # Breaking News settings and the Headlines bar's events
+│   ├── version.py                  # Version number, daily new-release check, pending-migration check
 │   ├── navigation.py               # "Back to Feed" links that return to the list you came from
 │   ├── filters.py                  # Jinja filters and display helpers
 │   ├── constants.py                # Shared constants (AGGREGATORS; TOPICS is dead, topics are DB-backed)
@@ -109,6 +118,7 @@ muckscraper/
 │   ├── blueprints/
 │   │   ├── admin/                  # Admin and maintenance routes (package: articles, bulk_actions, config_crud, tools, ...)
 │   │   ├── auth.py                 # Sign-in (password or OIDC), sign-out, profile
+│   │   ├── reading.py              # Mark read / unread and the Recently read page
 │   │   └── public.py               # Public reader routes
 │   ├── static/                     # Shared static assets (css/theme.css holds the colour tokens)
 │   └── templates/                  # Jinja templates
@@ -129,17 +139,24 @@ muckscraper/
 │   ├── copy_detector.py            # Marks copied articles (wire copies) within a story
 │   ├── opinion_linker.py           # Links Op/Ed columns to stories, writes opinion roundups
 │   ├── scheduler.py                # Scheduled fetch runner
+│   ├── backfill.py                 # Fills in summaries and reports for older stories (Settings › LLM providers)
+│   ├── breaking_feed.py            # Breaking News: polls the RSS feeds for headlines (opt-in)
+│   ├── feed_catchup.py             # Catch-up: each run fetches the polled headlines it missed (opt-in)
+│   ├── byline_backfill.py          # Fills in bylines of articles stored before bylines were recorded
+│   ├── saved_settings.py           # Settings saved from the admin UI, overriding the environment
 │   ├── scraper.py                  # Scrape pipeline and fallback logic
 │   ├── story_grouper.py            # Story clustering logic
+│   ├── recent_pool.py              # In-memory pool of the week's stories that new articles are matched against
 │   ├── summarizer.py               # Story and article summaries
 │   ├── topic_classifier.py         # Topic classification helpers
 │   ├── headline_generator.py       # AI headline generation for grouped stories
-│   ├── allsides_lookup.py          # AllSides bias data lookup
+│   ├── allsides_lookup.py          # AllSides ratings: built-in list, pasted updates (Settings › AllSides ratings)
+│   ├── allsides_apply.py           # Applies a pasted AllSides update to outlets in the background
 │   ├── outlet_bias_llm.py          # LLM-based outlet bias scoring
 │   ├── backfill_images.py          # Utility: backfill missing story images
 │   ├── cleanup_duplicates.py       # Utility: deduplicate articles and stories
 │   └── merge_outlets.py            # Legacy script; use Merge Outlets in Admin Tools instead
-├── tests/                          # Automated tests
+├── tests/                          # Automated tests (SQLite); run_pg_tests.sh runs the Postgres-only ones in a throwaway container
 ├── screenshots/                    # Images used in this README
 ├── boot.sh                         # Docker app entrypoint
 ├── install.sh                      # First-time setup and upgrades
@@ -175,8 +192,8 @@ Recommended deployment:
 
 What the live deployment runs on, as a guide:
 
-- **The Docker stack:** 2 CPU cores and 8 GB of RAM is plenty (the containers use about 1.5 GB between them). Allow about 10 GB of disk for the images, plus the database: about 1.7 GB for 135,000 articles, search columns included.
-- **The LLM:** a GPU makes the difference. A full run makes about 1,200 LLM calls, one after another, so every second per call adds up. The live site uses a 10 GB GPU with `gemma4:12b-it-qat` (`OLLAMA_THINK=false`) and `nomic-embed-text`, both held on the GPU together; a full run of 250-300 new articles takes 25-35 minutes. On a smaller card, `gemma4:e4b-it-qat` (about 3 GB of VRAM) works. Ollama can run on a different machine from the stack (set `OLLAMA_HOST`).
+- **The Docker stack:** 2 CPU cores and 8 GB of RAM is plenty (the containers use about 1.5 GB between them). Allow about 10 GB of disk for the images, plus the database: about 3 GB for 180,000 articles, search columns included.
+- **The LLM:** a GPU makes the difference. A full run makes about 1,200 LLM calls, one after another, so every second per call adds up. The live site uses a 10 GB GPU with `gemma4:12b-it-qat` (`OLLAMA_THINK=false`) and `nomic-embed-text`, both held on the GPU together; a full run of 200-400 new articles takes 15-25 minutes (plus 25-50 with analyse every story switched on). On a smaller card, `gemma4:e4b-it-qat` (about 3 GB of VRAM) works. Ollama can run on a different machine from the stack (set `OLLAMA_HOST`).
 - **Ollama's context size:** set `OLLAMA_CONTEXT_LENGTH` to at least `16384` on the Ollama server (in its service environment, not in this `.env`). Older Ollama versions default to 4,096 tokens, which cuts off long story-summary prompts. MuckScraper never asks for a context size per call, so the server's setting is what every call gets.
 - **No GPU?** Send the summaries, or everything, to a cloud provider instead; see LLM behavior below.
 
@@ -257,6 +274,13 @@ git pull
 release's `CHANGELOG.md` entry first. To run only the migrations:
 `docker compose exec app flask db upgrade`.
 
+Admin Tools shows the version you're running and, once a day, whether a newer
+release is out. That check is one anonymous request to GitHub's public API
+(nothing about your install is sent); switch it off on Admin Tools or with
+`VERSION_CHECK=false` in `.env`. Admin Tools also warns when the code has
+migrations the database hasn't had yet, for a `git pull` without
+`./install.sh`. That warning needs no network.
+
 **Upgrading within a major version (e.g. `1.x` → `1.y`) never breaks your
 stored config or customizations** — topics, RSS feeds, prompts, scheduled
 fetches, and ingestion blocks you've edited stay as you left them.
@@ -285,6 +309,8 @@ An optional, read-only [MCP](https://modelcontextprotocol.io) server lets an AI 
 - Carry-over logic for underfilled editions
 - Publish-time duplicate-story filtering for same-event headline candidates
 - At most two stories from one running story per edition, so one big scandal can't fill the page
+- Breaking News bar on Headlines (opt-in): events three or more outlets report within 90 minutes, before the next edition
+- Catch-up (opt-in): busy feeds list only their last hour or two of stories, so the same poller collects every headline between runs and each run fetches the ones that scrolled off before it read the feed (sports and celebrity sections left out). On the live site it adds about 200 articles on a weekday
 
 ### News fetching
 - Scheduled multi-topic fetches
@@ -294,6 +320,7 @@ An optional, read-only [MCP](https://modelcontextprotocol.io) server lets an AI 
 - Outlets without a working feed can come in through Google News search feeds; links are resolved to the publisher's own URL before anything is stored
 - Duplicate article detection by URL and normalized title/outlet checks
 - Copied articles (wire copies, one outlet running another's piece) marked and not counted as extra sources
+- Bylines kept for articles and Op/Ed columns, cleaned of wire credits and job titles, and shown on article and story pages; a one-off backfill fills them in for articles stored before bylines were recorded
 - Junk filtered before storage: betting picks, fantasy advice, roundups, editorial cartoons, plus your own source and title blocks
 - Full-text search across articles and stories in Postgres, always current (no index to rebuild), with prefix and typo matching for as-you-type search
 
@@ -310,22 +337,26 @@ An optional, read-only [MCP](https://modelcontextprotocol.io) server lets an AI 
 - LLM-assisted borderline match handling
 - AI story headlines for grouped stories
 - Story summaries and deeper reports
-- Per-article summaries and deep analysis for edition articles; optionally (`ANALYZE_ALL_STORIES=true`, or the switch on Settings › LLM providers) for every story on every run, at about 30-40 extra minutes a run
+- Backfill that fills in summaries and reports for older stories in the background, optionally continuing after each run
+- Per-article summaries and deep analysis for edition articles; optionally (`ANALYZE_ALL_STORIES=true`, or the switch on Settings › LLM providers) for every story on every run, at about 25-50 extra minutes a run
 - Op/Ed kept apart from the news: its own page, opinion RSS feeds, columns linked to the stories they argue about, and a short opinion roundup per story
 - Stable-story skipping so unchanged stories do not keep reprocessing
 
 ### Reading and search
 - Headlines, Grouped Stories (two or more articles) and All Stories views, with topic filters
 - Time windows (24 hours, 7 days, 30 days, all time) on the story lists and search
-- Search page with sortable Stories and Articles tables and custom date ranges
+- Search page with sortable Stories and Articles tables and custom date ranges, 25, 50 or 100 results a page; the Articles table has a Byline column
+- Outlets and Journalists lists on the Search page: every outlet and every byline name, A to Z with letter links and a filter that narrows as you type; each opens that outlet's or journalist's articles, whoever they were writing for. Articles with no byline are listed as "<Outlet> coverage"
 - Back to Feed returns to the card or search row you left
 - Relative timestamps ("3 hours ago") with the exact local time on hover
+- Mark as read, per reader: read stories drop off your Headlines, with a Recently read page to bring them back
 - Light and dark themes
 - Reader, Scraper and Admin accounts, and optional public read-only access
 - RSS 2.0 and JSON Feed for Headlines, All Stories and Grouped Stories (add `.rss` or `.json` to the page address); feeds keep the page's topic, time range and search filters
 
 ### Bias and metadata
 - Outlet bias labels with AllSides or model-based sourcing
+- AllSides ratings kept current from Settings › AllSides ratings: copy the AllSides ratings list in your browser, paste it, check the preview, apply. The ratings show an "as of" date (on the AS badge and the settings page), and Admin Tools and the Settings menu say when an update is due (monthly). The built-in list is checked against allsides.com with each release
 - Topic classification; a story's topics are the ones most of its articles share
 - Image capture from upstream feeds
 - Archived edition-story image support for stable published output
@@ -437,5 +468,5 @@ Important knobs include:
 ## Special Thanks
 
 - **[Langfuse](https://langfuse.com/)** — LLM observability and tracing, invaluable for debugging prompts and iterating on model behavior during development.
-- **[AllSides](https://www.allsides.com/)** — outlet bias ratings that inform MuckScraper's bias labeling. Their commitment to balanced news exposure is very much in the spirit of this project.
+- **[AllSides](https://www.allsides.com/)** — outlet bias ratings that inform MuckScraper's bias labeling. Their commitment to balanced news exposure is very much in the spirit of this project. [AllSides Media Bias Ratings](https://www.allsides.com/media-bias/ratings)™ by AllSides.com are licensed under a [Creative Commons Attribution-NonCommercial 4.0 International License](https://creativecommons.org/licenses/by-nc/4.0/).
 - **[Meilisearch](https://www.meilisearch.com/)** — powered MuckScraper's search from the early days until November 2026, when [bballdavis](https://github.com/bballdavis) moved search into Postgres ([#32](https://github.com/grregis/MuckScraper/pull/32)). It was quick to set up and served the project well while it grew; thanks to its team for a great open-source search engine.

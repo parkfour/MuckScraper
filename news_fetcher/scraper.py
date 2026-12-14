@@ -3,12 +3,12 @@
 
 import requests
 from bs4 import BeautifulSoup
-import bleach
 import os
 import logging
 from difflib import SequenceMatcher
 import re
 import json
+import threading
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from urllib.parse import urljoin, urlparse, urlunparse, parse_qsl, urlencode
@@ -21,7 +21,7 @@ HEADERS_DEFAULT = {
 
 # The allowlist lives in aggregator/html_safety.py so the templates filter
 # with exactly the same rules at render time.
-from aggregator.html_safety import ALLOWED_ATTRIBUTES, ALLOWED_TAGS, sanitize_html  # noqa: E402,F401
+from aggregator.html_safety import ALLOWED_ATTRIBUTES, ALLOWED_TAGS, clean_inline, sanitize_html  # noqa: E402,F401
 from news_fetcher.bylines import author_from_html, jsonld_items  # noqa: E402
 
 # No crawler user agent and no headless browser for paywalled sites (Regis,
@@ -551,6 +551,22 @@ _ARTICLE_TYPES = {
 }
 
 
+_parsed = threading.local()
+
+
+def _soup_of(html):
+    """The parsed page, read-only, parsed once per page. A scrape used to parse
+    the same HTML several times (metadata, variant links, byline), each with
+    the pure-Python parser, which is about twice as slow as lxml's. The last
+    page parsed on this thread is kept; callers must not modify what they get."""
+    cached = getattr(_parsed, "entry", None)
+    if cached is not None and cached[0] is html:
+        return cached[1]
+    soup = BeautifulSoup(html, "lxml")
+    _parsed.entry = (html, soup)
+    return soup
+
+
 def _is_article_type(item):
     if not isinstance(item, dict):
         return False
@@ -573,7 +589,7 @@ def extract_structured_metadata(html, url):
     schema.org/article meta tags. Returns sanitized HTML or None.
     """
     try:
-        soup = BeautifulSoup(html, "html.parser")
+        soup = _soup_of(html)
     except Exception as e:
         logger.info(f"  [Metadata] Parse error for {url[:60]}: {e}")
         return None
@@ -643,9 +659,9 @@ def extract_structured_metadata(html, url):
         if headline:
             clean_hl = _clean_text(headline)
             if clean_hl:
-                parts.append(f"<h2>{bleach.clean(clean_hl, strip=True)}</h2>")
+                parts.append(f"<h2>{clean_inline(clean_hl)}</h2>")
         for p in paragraphs:
-            cleaned_p = bleach.clean(p, strip=True)
+            cleaned_p = clean_inline(p)
             if cleaned_p:
                 parts.append(f"<p>{cleaned_p}</p>")
 
@@ -674,7 +690,7 @@ def build_variant_urls(url, html=None):
 
     if html:
         try:
-            soup = BeautifulSoup(html, "html.parser")
+            soup = _soup_of(html)
             canonical = soup.find("link", rel=lambda value: value and "canonical" in value.lower())
             if canonical and canonical.get("href"):
                 add(urljoin(url, canonical["href"]))
@@ -719,22 +735,29 @@ def build_variant_urls(url, html=None):
     return variants
 
 
-def extract_article_html_bs4(url, headers=None):
+def extract_article_html_bs4(url, headers=None, html=None):
     """
     Scrape article using BS4 and return sanitized HTML string.
     Falls back to readability if direct extraction fails.
+
+    `html` is the page the caller already fetched and has already run
+    readability on: it is then neither downloaded again nor sent through
+    readability again (a page that failed once fails the same way; that was a
+    second download and a second parse for every article readability could
+    not read).
     """
     if headers is None:
         headers = HEADERS_DEFAULT
     try:
-        response = requests.get(url, headers=headers, timeout=10)
-        response.raise_for_status()
-        html = response.text
+        if html is None:
+            response = requests.get(url, headers=headers, timeout=10)
+            response.raise_for_status()
+            html = response.text
 
-        # Try readability first — it's smarter than manual selectors
-        content = extract_with_readability(html, url)
-        if content:
-            return content
+            # Try readability first — it's smarter than manual selectors
+            content = extract_with_readability(html, url)
+            if content:
+                return content
 
         # Fall back to manual BS4 extraction
         soup = BeautifulSoup(html, "html.parser")
@@ -790,8 +813,16 @@ def extract_article_html_bs4(url, headers=None):
 
 
 def scrape_article(url, fallback_content=None, force=False):
+    """Main scraping entry point (see _scrape_publisher)."""
+    try:
+        return _scrape_publisher(url, fallback_content=fallback_content, force=force)
+    finally:
+        _parsed.entry = None  # a parsed page is tens of MB; don't hold the last one per thread
+
+
+def _scrape_publisher(url, fallback_content=None, force=False):
     """
-    Main scraping entry point.
+    Scrape one article.
     The fallback order stays within the publisher's own surface area:
     direct HTML extraction, content variants, structured metadata, then
     caller-provided RSS/API descriptions.
@@ -898,19 +929,21 @@ def scrape_article(url, fallback_content=None, force=False):
         try:
             response = _fetch_html(candidate_url, headers=headers)
             http_status = response.status_code
+            # response.text decodes the body on every access; once.
+            page_html = response.text
             # try_bs4(url) passes headers=None, which _fetch_html turns into
             # HEADERS_DEFAULT; comparing to HEADERS_DEFAULT alone never matched.
             if candidate_url == url and headers in (None, HEADERS_DEFAULT):
-                initial_html = response.text
-            content = extract_with_readability(response.text, candidate_url)
+                initial_html = page_html
+            content = extract_with_readability(page_html, candidate_url)
             if content:
                 return finalize_content(content, method)
 
-            content = extract_structured_metadata(response.text, candidate_url)
+            content = extract_structured_metadata(page_html, candidate_url)
             if content:
                 return finalize_content(content, f"{method}_metadata", SCRAPE_STATUS_FALLBACK)
 
-            content = extract_article_html_bs4(candidate_url, headers=headers)
+            content = extract_article_html_bs4(candidate_url, headers=headers, html=page_html)
             if content:
                 return finalize_content(content, method)
         except requests.HTTPError as exc:
@@ -924,7 +957,7 @@ def scrape_article(url, fallback_content=None, force=False):
 
     def with_author(result):
         if initial_html and result is not None:
-            result.author = author_from_html(initial_html)
+            result.author = author_from_html(initial_html, soup=_soup_of(initial_html))
         return result
 
     result = try_bs4(url, method="bs4")
@@ -958,7 +991,7 @@ def scrape_article(url, fallback_content=None, force=False):
 
     if fallback_content:
         logger.info(f"  [Scraper] Falling back to feed/API description for {url[:60]}")
-        content = sanitize_html(f"<div><p>{bleach.clean(_clean_text(fallback_content), strip=True)}</p></div>")
+        content = sanitize_html(f"<div><p>{clean_inline(_clean_text(fallback_content))}</p></div>")
         if len(_clean_text(fallback_content)) >= 80:
             return with_author(finalize_content(content, "feed_description", SCRAPE_STATUS_FALLBACK))
 

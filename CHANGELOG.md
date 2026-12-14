@@ -6,11 +6,138 @@ All notable changes to MuckScraper are documented here.
 
 ## [Unreleased]
 
+## [1.4.0] - 2026-12-13
+
 ### Upgrading
-- **Run `./install.sh` between fetches.** It applies one migration, which only
-  adds the `read_items` table (Mark as read). Nothing you configured changes.
+- **Images now run Python 3.13** (was 3.10, which stopped getting security
+  fixes in October 2026). Rebuild with `./install.sh` or
+  `docker compose build --pull && docker compose up -d`. `psycopg2-binary`
+  goes to 2.9.11 and SQLAlchemy to 1.4.54 (the last 1.4 release; it has no
+  3.13 wheel, so it installs as pure Python). Newer Pillow, soupsieve and
+  dnspython releases with security fixes need 3.11 or later and now install.
+- **Run `./install.sh` between fetches.** Two migrations, both additive
+  (nothing you configured changes): `d5a9c3e1b7f2` indexes `articles.author`
+  for the Journalists list, and `e8c4a2f6d1b9` adds three nullable columns and
+  an index to `feed_entries` for catch-up. Until they run, Admin Tools says
+  updates are waiting for the database.
+- **New optional setting:** `FEED_CATCH_UP_ENABLED` (default off), also on
+  Settings › Breaking News.
+- **New optional setting:** `VERSION_CHECK` (default on). Set it to `false`
+  in `.env`, or use the switch on Admin Tools, to stop the daily new-release
+  check.
 
 ### Added
+- Settings › AllSides ratings: update outlet bias ratings from AllSides by
+  pasting its ratings list. AllSides doesn't let scripts read its site, so
+  the page links to the list; copy it in your browser, paste it, check the
+  preview (every rating that would change, outlets not in your database yet,
+  opinion and Mixed ratings left out) and apply. The scheduler then updates
+  the matching outlets and all their articles in the background (the page
+  shows its progress), the built-in list stays underneath, and the page shows
+  when the ratings were last updated and says when an update is due (after
+  30 days). Every full run now also brings outlets in line with the ratings
+  (it was once a month); when nothing changed it takes well under a second.
+- The built-in AllSides list is brought up to date with allsides.com as of
+  2026-12-11: 109 names, 35 of them new, and several big outlets re-rated
+  (among them The New York Times and The Washington Post, Left to Lean Left;
+  The Wall Street Journal and BBC News to Center; The Daily Caller and
+  Newsmax, Right to Lean Right). Your outlets take the new ratings on the
+  first full run after upgrading. A rating you pasted on Settings › AllSides
+  ratings still wins.
+- The ratings carry an "as of" date: the newer of the built-in list's date and
+  your last paste. It shows on the AS badge's tooltip and on the AllSides
+  ratings page, so a reader can spot a stale list. Admin Tools has an AllSides
+  card with the date and an "Update due" tag once the ratings are 30 days
+  old, and the Settings menu marks the page DUE. The old Sync AllSides Ratings
+  card is gone: every full run does that now.
+- The AllSides ratings now carry their licence: AllSides Media Bias
+  Ratings™ by AllSides.com are licensed under CC BY-NC 4.0 (in
+  `allsides_lookup.py` and the README).
+- Admin Tools shows the version you're running, and once a day the scheduler
+  checks GitHub for a newer release and says so there, with a link to its
+  release notes. The check is one anonymous request to GitHub's public API;
+  nothing about your install is sent. It is on by default: switch it off on
+  Admin Tools or with `VERSION_CHECK=false` in `.env`.
+- Admin Tools warns when the code has database migrations that haven't been
+  applied (a `git pull` without `./install.sh`), and the scheduler logs it at
+  start. No network involved.
+- Search has Outlets and Journalists tabs: every outlet and every byline
+  name, A to Z, with letter links, sortable columns and a filter that narrows
+  the list as you type. A journalist is a name, whoever they were writing
+  for, listed directory style ("Doe, Jane"), and each name in a shared byline
+  counts for that journalist. Each entry opens the Articles tab limited to
+  it. An outlet's articles with no byline are listed as "<Outlet> coverage";
+  articles from before this install recorded bylines show a dash and aren't
+  listed. The Articles table gains a Byline column (names as the byline
+  reads), and bylines and outlets link to their lists.
+- Search shows 25, 50 or 100 results a page on every tab (25 by default;
+  Stories and Articles were 50).
+- Catch-up, off by default (Settings › Breaking News › Collect headlines
+  between runs, or `FEED_CATCH_UP_ENABLED=true`). Busy feeds list only their
+  last hour or two of stories (the New York Post's 25 entries covered about
+  40 minutes), so a run every few hours never saw most of them: over 42
+  hours, 1,005 of the 2,244 headlines the Breaking News poller collected
+  never became articles. With catch-up on, the same poller runs every few
+  minutes even with the Breaking News bar off, keeps each headline's feed
+  description and byline, and every run, right after its own RSS fetch,
+  sends the ones it doesn't have through normal ingestion. It leaves out
+  sports, celebrity and lifestyle sections (`/sports/`, `/lifestyle/`,
+  Page Six and the like): on the first night they were 306 of 551 articles.
+  When "analyse every story" is on, it skips one-outlet stories whose only
+  new articles came from catch-up, until a second outlet joins them. More
+  articles (about 200 a day on this install), so runs take a little longer.
+- Byline backfill for articles stored before bylines were recorded:
+  `docker compose exec scheduler python -m news_fetcher.byline_backfill start
+  --keep-going` (also `stop`, `status`, `reset`). It fetches each older
+  article's page once, reads the author the page declares, and cleans it with
+  ingestion's rules; no model is involved. Readable articles only, newest
+  first, at most one request a second per site, and a site that refuses five
+  times in a row is left alone. It stops for pipeline runs (and 10 minutes
+  before one) and, with `--keep-going`, starts again after them. Articles it
+  can't find a byline for keep the dash in the Journalists list.
+- Live search in the shared search box (#35, thanks @bballdavis): results
+  appear as you type, grouped into stories and articles, with keyboard
+  navigation; Enter still runs the full search.
+
+## [1.3.0] - 2026-12-08
+
+### Upgrading
+- **Run `./install.sh` between fetches.** It rebuilds the images (one new
+  package, `nh3`, the faster HTML cleaner) and applies six migrations. All of
+  them only add: two tables (`read_items` for Mark as read, `feed_entries` for
+  Breaking News), columns (Op/Ed `author`; `articles.model_lean`,
+  `model_lean_reason`, `model_lean_at`), an index on `articles.fetched_at`, and
+  the updated `outlet_bias.by_article` prompt where you never edited it.
+  Nothing you configured changes.
+- **New optional settings**, all off or at safe defaults: `BREAKING_NEWS_ENABLED`
+  (default off), `BREAKING_POLL_MINUTES`, `BREAKING_MIN_OUTLETS`,
+  `BREAKING_SPAN_MINUTES`, and `GEMINI_TIMEOUT_SECONDS` (default 60). Breaking
+  News can also be switched on from Settings › Breaking News.
+
+### Added
+- Breaking News polling, off by default. Settings › Breaking News (or
+  `BREAKING_NEWS_ENABLED=true` in `.env`) has the scheduler read the general RSS
+  feeds every 10 minutes (`BREAKING_POLL_MINUTES`) and store each headline in a
+  new `feed_entries` table: title, link, outlet, time. Nothing is scraped and no
+  model is called; Google News search feeds are skipped, and headlines the
+  pipeline would refuse (ingestion blocks, betting, promos, opinion, roundups)
+  are neither stored nor counted. An event is flagged as breaking when three
+  outlets (`BREAKING_MIN_OUTLETS`) carry it within 90 minutes
+  (`BREAKING_SPAN_MINUTES`), or when a feed marks it ("BREAKING:", "LIVE:")
+  and at least two outlets carry it, and it doesn't match a story we already
+  had. Entries are deleted after three days.
+- A Breaking News bar on Headlines, under the edition line, while Breaking News
+  is switched on and something is breaking: the newest three events from the
+  last 12 hours, each a compact row that links to the outlet's own article, and
+  refreshing in place every two minutes. Latest edition only; a past edition
+  and the RSS and JSON feeds don't carry it.
+- Bylines are shown: on the article page ("By ..."), beside each source on a
+  story page, and on Op/Ed pieces, which now keep their columnist's name from
+  the feed (or from the page when the feed has none). Bylines read better:
+  wire credits and job titles after a name are dropped ("ROB GILLIES
+  Associated Press" is "Rob Gillies", "Sam Jones Madrid correspondent" is
+  "Sam Jones"), agencies and user names are not taken for a person, and a long
+  list of names ends "and others".
 - Mark as read, per reader. A signed-in reader can mark a story read from a
   Headlines card (Mark as read, with Undo for twelve seconds) or from the story
   or article page. Read stories drop out of that reader's Headlines, with a
@@ -35,20 +162,75 @@ All notable changes to MuckScraper are documented here.
   turns them off.
 
 ### Changed
+- Page navigation is one rounded bar: Previous, the page numbers with the
+  current page as a filled circle, and Next. Gaps show an ellipsis that opens
+  a box to type a page number; phones get Previous, "6 of 120" and Next.
+  It replaces the separate First, Previous, page box, Next and Last buttons
+  on All Stories, Grouped Stories, Headlines, Op/Ed and Search.
+- Article HTML is cleaned with `nh3` (a Rust library) instead of `bleach`,
+  several times faster. It runs on every scrape and again whenever the web
+  app shows an article. The allowed tags, attributes and links are the same,
+  and a stripped tag still keeps its text. On badly nested HTML the two parse
+  slightly differently, and entities such as `&copy;` are written as the
+  character. `bleach` stays installed as a fallback and for the feeds.
+- The low-value filter also drops prediction-market and gambling filler
+  ("Kalshi odds for the Fed", "Polymarket odds for the Fed", sportsbook promos,
+  "best sweepstakes casinos" roundups). It matches phrases, not brand names,
+  so news about those companies still gets through.
 - Headlines can be written from titles with their publication dates
   (`{dated_titles}` in the headline prompt), and a headline that copies the
   prompt's own example wording is rejected. The default prompt is unchanged.
+- Story grouping keeps the week's stories as a light pool instead of loading
+  every one as a full object for each feed batch. Titles are indexed by word,
+  and article embeddings are held in memory as one matrix, so the nearest
+  article is a single dot product rather than a pgvector scan over every
+  stored vector for each new article. Same title rules and same similarity;
+  stories that tie on the title check are now settled the same way in the pool
+  and in plain Story lists (most articles, then the most recent article, then
+  the newest story) instead of by load order. The grouping review still
+  matches against plain Story lists. The title cache is also larger than the week's titles, so
+  a pass no longer misses it on every lookup.
 - Topics: an article keeps its own topics instead of inheriting its story's
   whole list, and a story's topics are the ones at least a quarter of its
   articles share (small stories keep them all). Before, big stories collected
   every topic any article had and passed them on, so a story about a
   nationwide flight ground stop ended up under Sports.
+- Scraping parses each page once. The share-image, metadata, variant-link and
+  byline steps used to parse the same HTML separately with the pure-Python
+  parser; they now share one lxml parse, an article readability cannot read is
+  no longer downloaded and parsed a second time, and the parsed page is released
+  when the scrape ends. The scraped text is unchanged.
 - An edition carries at most two stories from one running story. Stories
   count as one running story when their headlines share a name (a person,
   company or place, not a party, institution or US state) and their articles
   are alike. One scandal had taken five of an edition's 20 places.
+- The check for a login or error page repeated across an outlet reads each
+  outlet's last ten article texts once and keeps them, instead of loading ten
+  whole article bodies for every new article. The audit still reads the
+  database. A page edited elsewhere is seen within ten minutes.
+- The copied-articles step skips stories whose articles were all checked
+  after they were fetched, and keeps each article's text fingerprints between
+  runs instead of reading every story's text again. A run with nothing new now
+  finds nothing to do; the marks it sets are unchanged. Its metrics count only
+  the stories it checked.
+- `articles.fetched_at` is indexed. The quality report, copy detector,
+  opinion linker, headline generator and scrape blocklist page all select
+  articles fetched since some time and scanned the whole table to do it.
+  Run `./install.sh` to apply the migration.
 
 ### Fixed
+- Read marks follow a merge: when the grouping review or the re-group pass
+  folds one story into another, each reader's Mark as read moves to the
+  surviving story instead of being deleted with the old one, so a story a
+  reader has read doesn't show up on their Headlines again.
+- A catch-up run after the scheduler restarts now wakes the Ollama machine
+  first (Wake-on-LAN to `OLLAMA_MAC`, up to 5 minutes for the model to answer).
+  Scheduled runs are woken by an outside job, but a catch-up run was not, so a
+  restart between runs while the machine slept stored a whole run's articles
+  with no embeddings or topics.
+- An edition no longer picks a story with no summary yet whose only readable
+  article is one the summary would leave out as off-topic (a misgrouped
+  article). One went out with no summary or report.
 - After a sign-in session timed out (OIDC `session_lifetime`), the sidebar's
   LLM status poll followed the login redirect and showed the LLM as offline.
   It now gets a 401 and the page reloads to the sign-in page.
@@ -57,6 +239,26 @@ All notable changes to MuckScraper are documented here.
   backfill requested from the admin page waited for the next restart's run to
   end. It is now a job of its own, and pipeline runs still never overlap (a
   scheduled hour that comes during a run is skipped).
+- Pages settle at first paint. The saved theme was applied by a script at the
+  end of each page, so a dark-theme reader saw a light page flip to dark; the
+  theme script now loads in `<head>` on Headlines, All Stories, the story,
+  article, Op/Ed and editions pages and the login page. It also sets
+  `html[data-sidebar]` from the saved menu state, which `feed_header.css`
+  already expected, so a collapsed sidebar starts collapsed and the centred
+  search no longer slides over once the page's script runs.
+- Rate bias no longer answers Center for nearly every article. It gave the
+  model the title and the first 600 characters (the lede, the most neutral
+  part of a news story) and asked for a bare number. It now reads up to 4,000
+  characters, the prompt names what to judge (framing, word choice, sourcing,
+  selection) and says Center has to be earned, and the reply is read as
+  `LEAN: 3` followed by a one-line reason, or as a bare number. A migration
+  replaces the stored `outlet_bias.by_article` prompt only where it was never
+  edited; run `./install.sh` to apply it.
+- Rate bias no longer overwrites the article's rating. An article's rating is
+  its outlet's (AllSides or the outlet's own rating), and that is what the
+  Left/Center/Right counts use; the model's reading of one article is now kept
+  apart in `model_lean` with its one-line reason, and shown on the article page
+  as "Model's read of this article".
 - An edition no longer drops a story as a "duplicate" of an unrelated one
   because two of their article titles look alike (a newsletter title covering
   two stories, or two events in one place); near-identical titles now also

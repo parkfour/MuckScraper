@@ -376,6 +376,45 @@
         <p>Tools marked with <span class="badge badge-broad">⚠ Broad change</span> are less destructive, but they still update many existing records at once and can change how content is categorized or interpreted.</p>
     </div>
 
+    {%- set vs = version_status %}
+    <div class="section" id="version">
+        <div class="section-head">
+            <div class="section-title">Version</div>
+            <div class="section-copy">MuckScraper {{ vs.current }}.
+                {%- if vs.update_available %} <strong>{{ vs.latest }} is available.</strong> <a href="{{ vs.release_url }}" target="_blank" rel="noopener noreferrer">Release notes</a>, then update with <code>git pull</code> and <code>./install.sh</code>.
+                {%- elif vs.enabled and vs.latest %} This is the latest release.
+                {%- endif %}</div>
+        </div>
+        {%- if vs.migrations.state == 'behind' %}
+        <div class="warning-banner">
+            <strong>Updates are waiting for the database.</strong>
+            <p>The code has newer migrations than the database (database at <code>{{ vs.migrations.database|join(', ') }}</code>, code at <code>{{ vs.migrations.code|join(', ') }}</code>). Run <code>./install.sh</code> between fetches to apply them; pages that use the new tables or columns fail until then.</p>
+        </div>
+        {%- elif vs.migrations.state == 'ahead' %}
+        <div class="warning-banner">
+            <strong>The database is newer than this code.</strong>
+            <p>The database was upgraded to <code>{{ vs.migrations.database|join(', ') }}</code>, which this checkout doesn't know. It is usually running an older branch or commit than the one that upgraded it.</p>
+        </div>
+        {%- endif %}
+        <div class="tool-list">
+            <div class="tool-card">
+                <div class="tool-card-title">Check for new releases</div>
+                <p>Once a day the scheduler asks GitHub for the project's latest release: one anonymous request, nothing about this install is sent. Also set with <code>VERSION_CHECK</code> in <code>.env</code>; switching it here wins.</p>
+                <div class="meta-row">
+                    <span class="badge">{{ 'Enabled' if vs.enabled else 'Disabled' }}</span>
+                    {%- if vs.enabled and vs.checked_at %}
+                    <span>Last checked {{ vs.checked_at | local_datetime }}{% if vs.error %} (failed: {{ vs.error }}){% endif %}</span>
+                    {%- endif %}
+                </div>
+                <form method="POST" action="{{ url_for('admin.toggle_version_check') }}">
+                    <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+                    <input type="hidden" name="enabled" value="{{ 'false' if vs.enabled else 'true' }}">
+                    <button type="submit" class="btn">{{ 'Disable' if vs.enabled else 'Enable' }}</button>
+                </form>
+            </div>
+        </div>
+    </div>
+
     <div class="section">
         <div class="section-head">
             <div class="section-title">Configuration</div>
@@ -592,16 +631,12 @@
                 {{ bulk_task_status_box("force_resummarize") }}
             </div>
             <div class="tool-card">
-                <div class="tool-card-title">Sync AllSides Ratings</div>
-                <p>Refreshes outlet bias from the built-in AllSides mapping and propagates updated outlet scores to related articles.</p>
+                <div class="tool-card-title">AllSides ratings</div>
+                <p>Ratings as of {{ allsides_as_of_text() }}{% if allsides_status.due %}, more than {{ allsides_status.age_days }} days ago. Paste the current list from AllSides to bring them up to date{% else %}. Next check due in {{ allsides_status.next_in }} day{{ '' if allsides_status.next_in == 1 else 's' }}{% endif %}. Every full run applies them to the outlets.</p>
                 <div class="meta-row">
-                    <span class="badge">Maintenance</span>
+                    {%- if allsides_status.due %}<span class="badge badge-broad">Update due</span>{% else %}<span class="badge">Up to date</span>{% endif %}
                 </div>
-                <form method="POST" action="{{ url_for('admin.sync_allsides') }}">
-                    <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
-                    <input type="hidden" name="next" value="{{ url_for('admin.tools_page') }}">
-                    <button type="submit" class="btn">Sync AllSides Ratings</button>
-                </form>
+                <a class="btn" href="{{ url_for('admin.allsides_settings_page') }}">AllSides ratings</a>
             </div>
         </div>
     </div>

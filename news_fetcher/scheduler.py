@@ -25,6 +25,7 @@ from datetime import datetime, timedelta, timezone
 import logging
 import sys
 import threading
+import time
 import os
 import requests
 import json
@@ -938,6 +939,26 @@ def run_all_fetches(run_full_pipeline=True):
                 "reason": str(e),
             }
 
+        # Catch-up: the headlines the poller collected since the last run that
+        # scrolled off their feed before this run read it (news_fetcher/feed_catchup.py).
+        try:
+            from aggregator import breaking
+            if breaking.current()["catch_up"]:
+                from news_fetcher.feed_catchup import ingest_polled_headlines
+                catchup_metrics = ingest_polled_headlines()
+                run_metrics["rss_catchup"] = catchup_metrics
+                for key in ("input_articles", "stored", "new_outlets", "stories_touched"):
+                    run_metrics["totals"][key] += catchup_metrics.get(key, 0)
+                for key in ("skipped", "scrape_statuses", "bias_buckets", "bias_sources"):
+                    _merge_counts(run_metrics["totals"][key], catchup_metrics.get(key))
+            else:
+                run_metrics["rss_catchup"] = {"status": "skipped", "reason": "catch_up_off"}
+        except Exception as e:
+            db.session.rollback()
+            logging.error(f"Error in RSS catch-up: {e}")
+            run_metrics["status"] = "partial_error"
+            run_metrics["rss_catchup"] = {"status": "error", "reason": str(e)}
+
         # Op/Ed feeds go to their own table; their counts stay out of the news totals.
         try:
             run_metrics["oped_rss"] = fetch_and_store_oped_rss()
@@ -959,26 +980,20 @@ def run_all_fetches(run_full_pipeline=True):
                 run_metrics["status"] = "partial_error"
                 run_metrics["steps"]["retry_unrated_outlets"] = {"status": "error", "reason": str(e)}
 
-            # Run AllSides sync once a month
-            last_sync = get_last_allsides_sync()
-            if last_sync is None or (datetime.utcnow() - last_sync).days >= 30:
-                logging.info("--- Syncing AllSides bias ratings ---")
-                try:
-                    sync_allsides_ratings()
-                    set_last_allsides_sync()
-                    run_metrics["steps"]["allsides_sync"] = {"status": "ok"}
-                except Exception as e:
-                    db.session.rollback()
-                    logging.error(f"Error syncing AllSides ratings: {e}")
-                    run_metrics["status"] = "partial_error"
-                    run_metrics["steps"]["allsides_sync"] = {"status": "error", "reason": str(e)}
-            else:
-                days_since = (datetime.utcnow() - last_sync).days
-                logging.info(f"--- AllSides sync skipped ({days_since}/30 days) ---")
-                run_metrics["steps"]["allsides_sync"] = {
-                    "status": "skipped",
-                    "days_since_last_sync": days_since,
-                }
+            # Bring outlets in line with the AllSides ratings every full run
+            # (2026-12-11; was once a month). It only writes outlets whose
+            # rating differs, so it costs well under a second when nothing
+            # changed, and it finishes an apply that a restart interrupted.
+            logging.info("--- Syncing AllSides bias ratings ---")
+            try:
+                synced = sync_allsides_ratings()
+                set_last_allsides_sync()
+                run_metrics["steps"]["allsides_sync"] = {"status": "ok", "outlets_updated": synced}
+            except Exception as e:
+                db.session.rollback()
+                logging.error(f"Error syncing AllSides ratings: {e}")
+                run_metrics["status"] = "partial_error"
+                run_metrics["steps"]["allsides_sync"] = {"status": "error", "reason": str(e)}
 
             logging.info("--- Running headline ranking ---")
             _check_ollama_status_for_report(ollama_state, "before_headline_ranking")
@@ -1182,6 +1197,47 @@ def run_all_fetches(run_full_pipeline=True):
     logging.info("=== Scheduled fetch run complete ===")
 
 
+# How long a startup catch-up run waits for the model box to wake (a cold boot
+# answered in ~44 s on 2026-10-16; the chat server loads ~20 s after Ollama).
+STARTUP_WAKE_WAIT_SECONDS = 300
+
+
+def wake_model_box_for_startup_run(wait_seconds=STARTUP_WAKE_WAIT_SECONDS,
+                                   sleep=time.sleep, clock=time.monotonic):
+    """Wake the model box before a startup catch-up run. The scheduled runs
+    are woken beforehand by an outside job (n8n); a catch-up run after a
+    restart between runs was not, so on 2026-12-04 a 01:12 catch-up ran with
+    the box off and stored 343 articles with no embeddings or topics.
+
+    Sends Wake-on-LAN to OLLAMA_MAC and waits until the quality-tier model
+    answers, resending every 15 s. Returns True when it answers, False on
+    timeout (the run still goes ahead and fails fast, as before), None when no
+    OLLAMA_MAC is configured."""
+    mac = os.environ.get("OLLAMA_MAC", "").strip()
+    if not mac:
+        return None
+    with app.app_context():
+        if llm_client.check_llm_status(llm_client.TIER_QUALITY):
+            return True
+        logging.info("[Startup] Waking the model box before the catch-up run ...")
+        deadline = clock() + wait_seconds
+        while True:
+            try:
+                import wakeonlan
+                wakeonlan.send_magic_packet(mac)
+            except Exception as e:   # not fatal: the status check decides
+                logging.warning(f"[Startup] Wake-on-LAN failed: {e}")
+            if llm_client.check_llm_status(llm_client.TIER_QUALITY):
+                logging.info("[Startup] Model box is answering.")
+                return True
+            if clock() > deadline:
+                logging.warning(
+                    f"[Startup] Model box not answering after {wait_seconds} s; "
+                    "running the catch-up anyway.")
+                return False
+            sleep(15)
+
+
 def one_run_at_a_time(run):
     """Wrap `run` so a call that comes while another is still going returns at
     once instead of running alongside it. The scheduler's job threads share
@@ -1207,6 +1263,10 @@ if __name__ == "__main__":
         db.create_all()
         # A backfill marked running died with the previous process.
         backfill.mark_interrupted_at_startup()
+        from news_fetcher import byline_backfill
+        byline_backfill.mark_interrupted_at_startup()
+        from news_fetcher import allsides_apply
+        allsides_apply.mark_interrupted_at_startup()
         # A resumed backfill that runs out of work lets the box shut down.
         backfill.SUSPEND_HOOK = _notify_n8n
         # Only fetch on startup if enough time has passed. The run itself is a
@@ -1238,8 +1298,12 @@ if __name__ == "__main__":
 
     scheduler = BlockingScheduler()
     if startup_fetch:
+        def startup_run(full):
+            wake_model_box_for_startup_run()
+            return run_pipeline(full)
+
         scheduler.add_job(
-            run_pipeline,
+            startup_run,
             trigger="date",
             run_date=datetime.now(timezone.utc),
             args=[startup_full],
@@ -1267,6 +1331,102 @@ if __name__ == "__main__":
         id="backfill_poll",
         name="Backfill request check",
         replace_existing=True,
+    )
+
+    # Byline backfill (news_fetcher/byline_backfill.py): start requests, and
+    # restarting a keep-going pass after the run that stopped it.
+    def poll_byline_backfill():
+        from news_fetcher import byline_backfill
+        try:
+            byline_backfill.poll(app)
+        except Exception:
+            logging.exception("[Byline backfill] Poll failed")
+
+    logging.getLogger("apscheduler.executors.default").addFilter(
+        lambda record: "Byline backfill check" not in record.getMessage())
+    scheduler.add_job(
+        poll_byline_backfill,
+        trigger=IntervalTrigger(seconds=30),
+        id="byline_backfill_poll",
+        name="Byline backfill check",
+        replace_existing=True,
+        max_instances=1,
+        coalesce=True,
+    )
+
+    # AllSides ratings pasted on Settings › AllSides ratings: the page queues
+    # the update and this applies it to outlets and their articles.
+    def poll_allsides_apply():
+        from news_fetcher import allsides_apply
+        allsides_apply.poll(app)
+
+    logging.getLogger("apscheduler.executors.default").addFilter(
+        lambda record: "AllSides apply check" not in record.getMessage())
+    scheduler.add_job(
+        poll_allsides_apply,
+        trigger=IntervalTrigger(seconds=15),
+        id="allsides_apply_poll",
+        name="AllSides apply check",
+        replace_existing=True,
+        max_instances=1,
+        coalesce=True,
+    )
+
+    # Breaking News (news_fetcher/breaking_feed.py): checked every minute, polls
+    # when its interval has passed, and only while it is switched on.
+    def poll_breaking_feeds():
+        from news_fetcher import breaking_feed
+        with app.app_context():
+            try:
+                breaking_feed.run_if_due()
+            except Exception:
+                db.session.rollback()
+                logging.exception("[Breaking] Poll failed")
+
+    logging.getLogger("apscheduler.executors.default").addFilter(
+        lambda record: "Breaking News check" not in record.getMessage())
+    scheduler.add_job(
+        poll_breaking_feeds,
+        trigger=IntervalTrigger(minutes=1),
+        id="breaking_feeds",
+        name="Breaking News check",
+        replace_existing=True,
+        max_instances=1,
+        coalesce=True,
+    )
+
+    # New-release check (aggregator/version.py): once a day, first two
+    # minutes after start. Off when switched off on Admin Tools or with
+    # VERSION_CHECK=false. Also say in the log when migrations are waiting.
+    def check_version():
+        from aggregator import version
+        with app.app_context():
+            try:
+                version.run_check()
+            except Exception:
+                db.session.rollback()
+                logging.exception("[Version] Release check failed")
+
+    with app.app_context():
+        try:
+            from aggregator import version
+            migrations = version.migration_state()
+            if migrations["state"] == "behind":
+                logging.warning(
+                    "[Version] The database is behind the code's migrations (%s < %s): run ./install.sh",
+                    ", ".join(migrations["database"]), ", ".join(migrations["code"]))
+        except Exception:
+            db.session.rollback()
+
+    scheduler.add_job(
+        check_version,
+        trigger=IntervalTrigger(hours=24),
+        next_run_time=datetime.now(timezone.utc) + timedelta(minutes=2),
+        id="version_check",
+        name="Version check",
+        replace_existing=True,
+        max_instances=1,
+        coalesce=True,
     )
 
     logging.info(

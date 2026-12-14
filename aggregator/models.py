@@ -173,6 +173,8 @@ class Article(db.Model):
         db.Index("ix_articles_outlet_id",  "outlet_id"),
         db.Index("ix_articles_story_id",   "story_id"),
         db.Index("ix_articles_bias_score", "bias_score"),
+        db.Index("ix_articles_fetched_at", "fetched_at"),
+        db.Index("ix_articles_author", "author"),
         db.Index("ix_articles_search_vector", "search_vector", postgresql_using="gin"),
         db.Index("ix_articles_title_trgm", "title", postgresql_using="gin", postgresql_ops={"title": "gin_trgm_ops"}),
     )
@@ -210,6 +212,13 @@ class Article(db.Model):
     copy_of_id = db.Column(db.Integer, db.ForeignKey("articles.id", ondelete="SET NULL"), nullable=True, index=True)
     copy_overlap = db.Column(db.Float, nullable=True)
     copy_checked_at = db.Column(db.DateTime, nullable=True)
+    # The model's reading of this one article ("Rate bias", 2026-12-06). Kept
+    # apart from bias_score, which is the outlet's rating copied at ingestion
+    # and is what balance counts use: one article never overrides its outlet.
+    # Groundwork for rating outlets from their articles (TODO, bias rework).
+    model_lean = db.Column(db.SmallInteger, nullable=True)          # 1-5
+    model_lean_reason = db.Column(db.Text, nullable=True)           # the WHY line
+    model_lean_at = db.Column(db.DateTime, nullable=True)
     search_vector = deferred(db.Column(TSVECTOR, db.Computed(ARTICLE_SEARCH_VECTOR_SQL, persisted=True)))
     title_vector = deferred(db.Column(TSVECTOR, db.Computed(ARTICLE_TITLE_VECTOR_SQL, persisted=True)))
 
@@ -252,6 +261,7 @@ class OpinionPiece(db.Model):
     title      = db.Column(db.String, nullable=False)
     url        = db.Column(db.String, unique=True, nullable=False)
     source     = db.Column(db.String)
+    author     = db.Column(db.String, nullable=True)  # the columnist: feed author, else the scraped page (2026-12-06)
     outlet_id  = db.Column(db.Integer, db.ForeignKey("outlets.id", ondelete="SET NULL"))
     bias_score = db.Column(db.Float)  # the outlet's, copied at ingestion like Article.bias_score
     date       = db.Column(db.DateTime, default=datetime.utcnow)  # published
@@ -612,3 +622,39 @@ class ReadItem(db.Model):
     story = db.relationship("Story")
     article = db.relationship("Article")
     user = db.relationship("User", backref=db.backref("read_items", lazy="dynamic", cascade="all, delete-orphan"))
+
+
+class FeedEntry(db.Model):
+    """A headline seen in a general RSS feed, stored minutes after it is
+    published and before anything scrapes it (news_fetcher/breaking_feed.py,
+    aggregator/breaking.py). Only the headline, link, outlet and time are kept;
+    no page is fetched and no model is called. `outlet_count`, `is_breaking`
+    and `cluster_id` are set by the poller: `cluster_id` is the first entry
+    that reported the same event, so an event shows once. With catch-up on, a
+    run ingests the entries that aren't articles yet, so stories that scroll off
+    a busy feed between runs are still fetched."""
+    __tablename__ = "feed_entries"
+    __table_args__ = (
+        db.Index("ix_feed_entries_published_at", "published_at"),
+        db.Index("ix_feed_entries_breaking", "is_breaking", "published_at"),
+        db.Index("ix_feed_entries_ingest", "ingested_at", "first_seen_at"),
+    )
+
+    id            = db.Column(db.Integer, primary_key=True)
+    url           = db.Column(db.String(2000), nullable=False, unique=True)
+    link          = db.Column(db.String(2000), nullable=False)
+    title         = db.Column(db.String(500), nullable=False)
+    source_name   = db.Column(db.String(200), nullable=False)
+    feed_url      = db.Column(db.String(2000), nullable=True)
+    image_url     = db.Column(db.String(2000), nullable=True)
+    published_at  = db.Column(db.DateTime, nullable=False)
+    first_seen_at = db.Column(db.DateTime, nullable=False, default=datetime.utcnow)
+    outlet_count  = db.Column(db.Integer, nullable=False, default=1, server_default="1")
+    is_breaking   = db.Column(db.Boolean, nullable=False, default=False, server_default=db.false())
+    cluster_id    = db.Column(db.Integer, nullable=True)
+    # Catch-up (news_fetcher/feed_catchup.py): the feed's description (the
+    # fallback text ingestion uses when a page can't be read), its byline, and
+    # when a run turned the entry into an article or refused it.
+    description   = db.Column(db.Text, nullable=True)
+    author        = db.Column(db.String(300), nullable=True)
+    ingested_at   = db.Column(db.DateTime, nullable=True)
